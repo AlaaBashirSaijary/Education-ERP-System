@@ -1,21 +1,26 @@
 name: Publish demo to GitHub Pages
 
-# Publishes docs/demo (a static, clickable demo of the real pages) at
-# https://<owner>.github.io/<repo>/ . Enable once: Settings -> Pages -> Source: GitHub Actions.
+# 1) Pulls ONLY docs/demo and docs/video from the private code repo
+#    (AlaaBashirSaijary/Education-ERP-System-Code). Nothing else is copied.
+# 2) Publishes docs/demo at https://alaabashirsaijary.github.io/Education-ERP-System/
+# Needs a secret PRIVATE_REPO_TOKEN: a fine-grained token with access to
+# Education-ERP-System-Code only, permission Contents: Read-only.
 on:
+  schedule:
+    - cron: '17 * * * *'   # every hour
+  workflow_dispatch:
   push:
     branches: [claude/zen-cray-qms4d9]
     paths: ['docs/demo/**', '.github/workflows/pages.yml']
-  workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   deploy:
@@ -25,9 +30,52 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+
+      - name: Pull demo files from the private repo
+        id: sync
+        env:
+          TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "changed=false" >> "$GITHUB_OUTPUT"
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::PRIVATE_REPO_TOKEN is missing; publishing the demo as it is."
+            exit 0
+          fi
+          git clone --quiet --depth 1 --filter=blob:none --sparse \
+            "https://x-access-token:${TOKEN}@github.com/AlaaBashirSaijary/Education-ERP-System-Code.git" "$RUNNER_TEMP/src"
+          git -C "$RUNNER_TEMP/src" sparse-checkout set docs/demo docs/video
+          for d in docs/demo docs/video; do
+            mkdir -p "$d"
+            rsync -a --delete "$RUNNER_TEMP/src/$d/" "$d/"
+          done
+          rm -rf "$RUNNER_TEMP/src"
+          git add -A
+          bad=$(git diff --cached --name-only | grep -vE '^docs/(demo|video)/' || true)
+          if [ -n "$bad" ]; then echo "::error::Refusing files outside docs/demo and docs/video"; exit 1; fi
+          if git diff --cached --name-only | grep -qiE '\.php$|(^|/)\.env'; then echo "::error::PHP or .env in demo folders; not publishing"; exit 1; fi
+          if git diff --cached --quiet; then echo "No demo changes."; exit 0; fi
+          git config user.name "demo-sync"
+          git config user.email "noreply@github.com"
+          git commit -m "Update demo from private repo"
+          git push origin HEAD:claude/zen-cray-qms4d9
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Skip deploy when nothing changed on a scheduled run
+        id: gate
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ steps.sync.outputs.changed }}" != "true" ]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.gate.outputs.deploy == 'true'
+        uses: actions/configure-pages@v5
+      - if: steps.gate.outputs.deploy == 'true'
+        uses: actions/upload-pages-artifact@v3
         with:
           path: docs/demo
-      - id: deployment
+      - if: steps.gate.outputs.deploy == 'true'
+        id: deployment
         uses: actions/deploy-pages@v4
